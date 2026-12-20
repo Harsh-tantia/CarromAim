@@ -6,6 +6,7 @@ import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.DashPathEffect
 import android.graphics.Paint
+import android.graphics.PointF
 import android.graphics.RectF
 import android.view.MotionEvent
 import android.view.View
@@ -13,7 +14,7 @@ import kotlin.math.hypot
 
 class OverlayView(ctx: Context) : View(ctx) {
 
-    enum class Mode { CALIBRATE, PICK, RUN }
+    enum class Mode { CALIBRATE, PICK, SLIDER, RUN }
 
     @Volatile var mode = Mode.RUN
     val rect = RectF()
@@ -34,6 +35,14 @@ class OverlayView(ctx: Context) : View(ctx) {
     private var status = ""
     private var chosen: Disc? = null
     private var striker: Disc? = null
+    private var sliderTxt = ""
+    private var sliderPts: List<PointF> = emptyList()
+
+    fun setSliderState(text: String, pts: List<PointF>) {
+        sliderTxt = text
+        sliderPts = pts
+        invalidate()
+    }
 
     private val d = resources.displayMetrics.density
     private fun dp(v: Float) = v * d
@@ -129,6 +138,12 @@ class OverlayView(ctx: Context) : View(ctx) {
         val ox = rect.left
         val oy = rect.top
 
+        if (mode == Mode.SLIDER) {
+            for (p in sliderPts) c.drawCircle(p.x, p.y, dp(12f), pPick)
+            label(c, sliderTxt)
+            return
+        }
+
         if (mode == Mode.PICK) {
             for (dc in discs) c.drawCircle(ox + dc.x, oy + dc.y, dc.r + dp(3f), pRing)
             striker?.let { c.drawCircle(ox + it.x, oy + it.y, it.r + dp(3f), pStriker) }
@@ -203,7 +218,7 @@ class OverlayView(ctx: Context) : View(ctx) {
     private var lastY = 0f
 
     override fun onTouchEvent(e: MotionEvent): Boolean {
-        if (mode == Mode.PICK) {
+        if (mode == Mode.PICK || mode == Mode.SLIDER) {
             if (e.actionMasked == MotionEvent.ACTION_UP) onPick?.invoke(e.x, e.y)
             return true
         }

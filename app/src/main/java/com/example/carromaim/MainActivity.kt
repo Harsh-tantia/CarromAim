@@ -17,6 +17,7 @@ import android.widget.LinearLayout
 import android.widget.RadioButton
 import android.widget.RadioGroup
 import android.widget.ScrollView
+import android.widget.SeekBar
 import android.widget.TextView
 import android.widget.Toast
 
@@ -26,6 +27,9 @@ class MainActivity : Activity() {
     private lateinit var rbWhite: RadioButton
     private lateinit var rbBlack: RadioButton
     private lateinit var rbBoth: RadioButton
+    private lateinit var rbBack: RadioButton
+    private lateinit var rbToward: RadioButton
+    private lateinit var seekLen: SeekBar
     private lateinit var cbQueen: CheckBox
 
     private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
@@ -72,6 +76,34 @@ class MainActivity : Activity() {
         cbQueen = CheckBox(this).apply { text = "Allow picking the queen (red)"; isChecked = prefs.getBoolean("queen", true) }
         root.addView(cbQueen)
 
+        root.addView(text("Auto-play aim gesture", 16f, true))
+        val rgAim = RadioGroup(this).apply { orientation = RadioGroup.VERTICAL }
+        rbBack = RadioButton(this).apply { text = "Drag backwards from the striker (slingshot)"; id = 201 }
+        rbToward = RadioButton(this).apply { text = "Drag toward the target"; id = 202 }
+        rgAim.addView(rbBack); rgAim.addView(rbToward)
+        if (prefs.getInt("aimMode", 1) == 1) rbBack.isChecked = true else rbToward.isChecked = true
+        root.addView(rgAim)
+
+        val startLen = prefs.getInt("dragLen", 25)
+        val lenLabel = text("Drag length: $startLen% of board width", 14f)
+        root.addView(lenLabel)
+        seekLen = SeekBar(this).apply { max = 50; progress = startLen - 10 }
+        seekLen.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+            override fun onProgressChanged(sb: SeekBar?, p: Int, fromUser: Boolean) {
+                lenLabel.text = "Drag length: ${p + 10}% of board width"
+            }
+            override fun onStartTrackingTouch(sb: SeekBar?) {}
+            override fun onStopTrackingTouch(sb: SeekBar?) {}
+        })
+        root.addView(seekLen)
+
+        val accBtn = Button(this).apply {
+            text = "Open Accessibility settings (turn on Carrom Aim)"
+            setOnClickListener { startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) }
+        }
+        root.addView(accBtn)
+        root.addView(text("If it is greyed out: Settings > Apps > Carrom Aim > 3 dots > Allow restricted settings.", 13f))
+
         val start = Button(this).apply {
             text = "Start aim assistant"
             setOnClickListener { startAssistant() }
@@ -98,6 +130,8 @@ class MainActivity : Activity() {
         getSharedPreferences("cfg", Context.MODE_PRIVATE).edit()
             .putInt("mine", if (rbWhite.isChecked) 1 else if (rbBlack.isChecked) 2 else 3)
             .putBoolean("queen", cbQueen.isChecked)
+            .putInt("aimMode", if (rbBack.isChecked) 1 else 0)
+            .putInt("dragLen", seekLen.progress + 10)
             .apply()
 
         val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager

@@ -34,6 +34,7 @@ import android.widget.Button
 import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
+import kotlin.math.abs
 import kotlin.math.hypot
 
 class OverlayService : Service() {
@@ -72,6 +73,15 @@ class OverlayService : Service() {
     private var started = false
     private var targets: Set<Int> = setOf(1, 2, 3)
 
+    // auto-play
+    @Volatile private var autoOn = false
+    private val sliderPts = ArrayList<PointF>()
+    @Volatile private var sliderA: PointF? = null
+    @Volatile private var sliderB: PointF? = null
+    private var lastScene: Scene? = null
+    private var stableCount = 0
+    private var nextAllowed = 0L
+
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -89,6 +99,10 @@ class OverlayService : Service() {
 
         wm = getSystemService(Context.WINDOW_SERVICE) as WindowManager
         prefs = getSharedPreferences("cfg", MODE_PRIVATE)
+        if (prefs.getFloat("sx0", -1f) >= 0f) {
+            sliderA = PointF(prefs.getFloat("sx0", 0f), prefs.getFloat("sy0", 0f))
+            sliderB = PointF(prefs.getFloat("sx1", 0f), prefs.getFloat("sy1", 0f))
+        }
 
         val mine = prefs.getInt("mine", 3)
         val base: Set<Int> = when (mine) {
@@ -248,10 +262,13 @@ class OverlayService : Service() {
         }
 
         val bCal = btn("Save")
-        val bAuto = btn("Auto")
+        val bAuto = btn("Find board")
         val bPick = btn("Pick coin")
         val bClear = btn("Clear")
         val bStop = btn("Stop")
+        val bSlider = btn("Set slider")
+        val bShoot = btn("Shoot now")
+        val bAutoPlay = btn("Auto: OFF")
 
         bCal.setOnClickListener {
             val o = overlay ?: return@setOnClickListener
@@ -310,15 +327,59 @@ class OverlayService : Service() {
             if (o.mode == OverlayView.Mode.RUN) o.setResult(emptyList(), emptyList(), HINT, null, null)
         }
 
+        bSlider.setOnClickListener {
+            val o = overlay ?: return@setOnClickListener
+            if (o.mode == OverlayView.Mode.CALIBRATE) return@setOnClickListener
+            sliderPts.clear()
+            o.clearResult()
+            o.mode = OverlayView.Mode.SLIDER
+            setTouchable(true)
+            o.setSliderState("Tap the LEFT end of the striker slider", ArrayList(sliderPts))
+        }
+
+        bShoot.setOnClickListener {
+            bg?.post { toastMain(autoShoot()) }
+        }
+
+        bAutoPlay.setOnClickListener {
+            autoOn = !autoOn
+            bAutoPlay.text = if (autoOn) "Auto: ON" else "Auto: OFF"
+            stableCount = 0
+            lastScene = null
+            nextAllowed = 0L
+            if (autoOn && AutoPlayService.instance == null) {
+                Toast.makeText(this, "Turn on Carrom Aim in Accessibility settings first", Toast.LENGTH_LONG).show()
+            }
+        }
+
         bStop.setOnClickListener { stopSelf() }
 
         overlay?.onPick = { x, y ->
-            pick = PointF(x, y)
-            pickLocked = false
-            overlay?.let { it.mode = OverlayView.Mode.RUN }
-            setTouchable(false)
-            bPick.text = "Pick coin"
-            bg?.post { runAnalysis() }
+            val ov = overlay
+            if (ov != null && ov.mode == OverlayView.Mode.SLIDER) {
+                sliderPts.add(PointF(x, y))
+                if (sliderPts.size < 2) {
+                    ov.setSliderState("Now tap the RIGHT end of the slider", ArrayList(sliderPts))
+                } else {
+                    var a = sliderPts[0]
+                    var b = sliderPts[1]
+                    if (a.x > b.x) { val tmp = a; a = b; b = tmp }
+                    sliderA = a
+                    sliderB = b
+                    prefs.edit().putFloat("sx0", a.x).putFloat("sy0", a.y)
+                        .putFloat("sx1", b.x).putFloat("sy1", b.y).apply()
+                    ov.mode = OverlayView.Mode.RUN
+                    setTouchable(false)
+                    ov.setResult(emptyList(), emptyList(), "Slider saved", null, null)
+                }
+            } else {
+                pick = PointF(x, y)
+                pickLocked = false
+                overlay?.let { it.mode = OverlayView.Mode.RUN }
+                setTouchable(false)
+                bPick.text = "Pick coin"
+                bg?.post { runAnalysis() }
+            }
         }
 
         box.addView(handle)
@@ -326,6 +387,9 @@ class OverlayService : Service() {
         box.addView(bAuto)
         box.addView(bPick)
         box.addView(bClear)
+        box.addView(bSlider)
+        box.addView(bShoot)
+        box.addView(bAutoPlay)
         box.addView(bStop)
         panel = box
         wm.addView(box, lp)
@@ -336,7 +400,15 @@ class OverlayService : Service() {
     private val tick = object : Runnable {
         override fun run() {
             val m = overlay?.mode
-            if (m == OverlayView.Mode.RUN || m == OverlayView.Mode.PICK) runAnalysis()
+            if (autoOn && m == OverlayView.Mode.RUN) {
+                try {
+                    autoTick()
+                } catch (e: Exception) {
+                    Log.e(TAG, "auto-play error", e)
+                }
+            } else if (m == OverlayView.Mode.RUN || m == OverlayView.Mode.PICK) {
+                runAnalysis()
+            }
             bg?.postDelayed(this, INTERVAL_MS)
         }
     }
@@ -467,6 +539,135 @@ class OverlayService : Service() {
         val ch = chosen
         val sh = shots
         o.post { if (o.mode == OverlayView.Mode.RUN) o.setResult(discs, sh, stText, ch, st) }
+    }
+
+    // ------------------------------------------------------------- auto-play
+
+    private class Scene(val rect: RectF, val discs: List<Disc>, val st: Disc?, val rc: Float)
+
+    private fun scan(): Scene? {
+        val o = overlay ?: return null
+        grab()
+        val px = lastPx ?: return null
+        val rect = RectF(o.rect)
+        val l = (rect.left * SCALE).toInt().coerceIn(0, capW - 2)
+        val t = (rect.top * SCALE).toInt().coerceIn(0, capH - 2)
+        val w = (rect.width() * SCALE).toInt().coerceAtMost(capW - l)
+        val h = (rect.height() * SCALE).toInt().coerceAtMost(capH - t)
+        if (w < 60 || h < 60) return null
+        val det = Detector.detect(px, lastStride, l, t, w, h, o.mask, capW)
+        val offX = l / SCALE - rect.left
+        val offY = t / SCALE - rect.top
+        val rc = det.coinR / SCALE
+        val discs = det.coins.map { Disc(it.x / SCALE + offX, it.y / SCALE + offY, it.r / SCALE, it.type) }
+        val sd = det.striker
+        val st = if (sd != null) Disc(sd.x / SCALE + offX, sd.y / SCALE + offY, sd.r / SCALE, sd.type) else null
+        return Scene(rect, discs, st, rc)
+    }
+
+    private fun sameScene(a: Scene, b: Scene): Boolean {
+        if (a.discs.size != b.discs.size) return false
+        val sa = a.st ?: return false
+        val sb = b.st ?: return false
+        if (hypot(sa.x - sb.x, sa.y - sb.y) > 3f) return false
+        for (d in b.discs) {
+            var ok = false
+            for (e in a.discs) {
+                if (hypot(d.x - e.x, d.y - e.y) < 3f) { ok = true; break }
+            }
+            if (!ok) return false
+        }
+        return true
+    }
+
+    /** Called every tick while Auto is ON: waits for a calm board with your striker in place, then shoots. */
+    private fun autoTick() {
+        val now = System.currentTimeMillis()
+        if (now < nextAllowed) return
+        val sc = scan() ?: return
+        val prev = lastScene
+        lastScene = sc
+        if (sc.st == null || prev == null || !sameScene(prev, sc)) {
+            stableCount = 0
+            return
+        }
+        stableCount++
+        if (stableCount < 3) return
+        stableCount = 0
+        toastMain(autoShoot())
+        nextAllowed = System.currentTimeMillis() + 7000L
+    }
+
+    /** Places the striker (slider), aims and releases. Returns a short status message. */
+    private fun autoShoot(): String {
+        val o = overlay ?: return "Overlay not ready"
+        if (o.mode != OverlayView.Mode.RUN) return "Tap Save first (leave calibrate mode)"
+        val svc = AutoPlayService.instance ?: return "Turn on Carrom Aim in Accessibility settings first"
+        val a = sliderA
+        val b = sliderB
+        val canSlide = a != null && b != null
+
+        var goalX = -1f
+        var goalCx = 0f
+        var goalCy = 0f
+
+        for (attempt in 0 until 5) {
+            val sc = scan() ?: return "No screen picture yet"
+            val st = sc.st ?: return "Striker not found - is it your turn?"
+            val rect = sc.rect
+            val planner = ShotPlanner(rect.width(), rect.height(), sc.rc, st.r)
+
+            if (goalX < 0f) {
+                var best: Shot? = null
+                for (coin in sc.discs) {
+                    if (coin.type !in targets) continue
+                    for (s in planner.planFor(sc.discs, coin, st)) {
+                        if (!canSlide && !s.fromActual) continue
+                        val cur = best
+                        if (cur == null || s.score > cur.score) best = s
+                    }
+                }
+                val chosen = best ?: return "No shot found"
+                goalX = chosen.striker.x
+                goalCx = chosen.target.x
+                goalCy = chosen.target.y
+            }
+
+            val dx = goalX - st.x
+            if (abs(dx) > 0.012f * rect.width()) {
+                if (a == null || b == null) return "Set the slider first (Set slider button)"
+                val minX = Config.SIDE * rect.width()
+                val maxX = (1f - Config.SIDE) * rect.width()
+                val f0 = ((st.x - minX) / (maxX - minX)).coerceIn(0f, 1f)
+                val f1 = ((goalX - minX) / (maxX - minX)).coerceIn(0f, 1f)
+                svc.swipe(
+                    a.x + f0 * (b.x - a.x), a.y + f0 * (b.y - a.y),
+                    a.x + f1 * (b.x - a.x), a.y + f1 * (b.y - a.y), 450L
+                )
+                Thread.sleep(800L)
+                continue
+            }
+
+            // striker is in place: plan from the real position and shoot
+            val gc = sc.discs.minByOrNull { hypot(it.x - goalCx, it.y - goalCy) } ?: return "Target coin vanished"
+            val fire = planner.planFor(sc.discs, gc, st).firstOrNull { it.fromActual }
+                ?: return "No clear shot from the striker spot"
+            o.post { if (o.mode == OverlayView.Mode.RUN) o.setResult(sc.discs, listOf(fire), "", fire.target, st) }
+
+            val sx = rect.left + st.x
+            val sy = rect.top + st.y
+            var ax = fire.ghost.x - fire.striker.x
+            var ay = fire.ghost.y - fire.striker.y
+            val al = hypot(ax, ay)
+            if (al < 1f) return "Aim direction too short"
+            ax /= al
+            ay /= al
+            val len = prefs.getInt("dragLen", 25) / 100f * rect.width()
+            val sign = if (prefs.getInt("aimMode", 1) == 1) -1f else 1f
+            val ok = svc.swipe(sx, sy, sx + sign * ax * len, sy + sign * ay * len, 500L)
+            return if (ok) "Shot fired (rating ${fire.rating}, ${fire.kindName})" else "Gesture was cancelled"
+        }
+        return "Could not place the striker - set the slider again"
     }
 
     // -------------------------------------------------------------- cleanup
